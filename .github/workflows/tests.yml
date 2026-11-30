@@ -27,13 +27,12 @@ jobs:
         with:
           path: hermes-onebot-adapter
 
-      # ref 可用仓库变量 HERMES_AGENT_REF 钉到某个 commit/tag：
-      # Settings → Variables → Actions 新建该变量即可，默认跟 main。
+      # M-362：默认钉到 v0.23.5（PoC 镜像同版本）；仓库变量 HERMES_AGENT_REF 可覆盖。
       - name: Checkout hermes-agent
         uses: actions/checkout@v7
         with:
           repository: NousResearch/hermes-agent
-          ref: ${{ vars.HERMES_AGENT_REF || 'main' }}
+          ref: ${{ vars.HERMES_AGENT_REF || 'v0.23.5' }}
           path: hermes-agent
           fetch-depth: 1
 
@@ -57,7 +56,26 @@ jobs:
         # aiohttp 是插件自身的运行依赖（适配器 + 测试 harness 都用它），但宿主
         # 把它放在 messaging extra 里——全量 sync 那个 extra 会拖进 telegram/discord
         # 一堆无关包，所以这里单独 --with，沿用宿主同一个 CVE pin。
+          # 桩集成测试（tests/test_stub_integration.py）把对照报告写到这里
+          ONEBOT_REPORT_DIR: ${{ runner.temp }}/onebot-report
+        # pyyaml：vendored OneBot 桩（tests/_vendor/onebot_stub）读场景 YAML 用
         run: >-
           uv run --project ../hermes-agent --no-sync
-          --with aiohttp==3.14.5
-          python -m pytest tests/ -q
+          --with aiohttp==3.14.5 --with pyyaml
+          python -m pytest tests/ -q -rA
+
+      - name: Stub report → step summary
+        if: always()
+        run: |
+          f="${{ runner.temp }}/onebot-report/report.md"
+          if [ -f "$f" ]; then
+            { echo "## OneBot stub replay (tests/scenarios/hermes-bridge.yaml)"; echo; cat "$f"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload stub recordings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: onebot-stub-report
+          path: ${{ runner.temp }}/onebot-report
+          if-no-files-found: ignore

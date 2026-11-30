@@ -1,7 +1,7 @@
 name: onebot-adapter
 label: OneBot (QQ)
 kind: platform
-version: 0.1.3
+version: 0.2.0
 # 平台插件默认延迟加载；不声明 provides_tools 时，CLI/TUI 进程（不物化平台）
 # 不会运行 register()，onebot_call 工具在非 gateway 会话中完全缺失（#78050 语义）。
 # 声明后 loader 会从 tools.py 预注册客户端工具（要求 tools.py 有 register_tools(ctx)）。
@@ -85,4 +85,24 @@ optional_env:
   - name: ONEBOT_STRIP_PREFIXES
     description: "Comma-separated literal prefixes stripped from the start of each outbound line (default empty); literal only, never interpreted as regex, never applied mid-line"
     prompt: "Literal line-start prefixes to strip (comma-separated)"
+    password: false
+  - name: ONEBOT_GROUP_MODE
+    description: "Group intake: mention (default — only messages that @-mention or reply to the bot reach the agent) or all (every message in an allowed group reaches the agent; unaddressed ones carry reply_expected=False so a bare [SILENT] reply stays silent)"
+    prompt: "Group mode: mention/all (default mention)"
+    password: false
+  - name: ONEBOT_GROUP_PROMPT
+    description: "Override the session-stable channel prompt used in group mode=all (default explains [SILENT])"
+    prompt: "Group channel prompt override (optional)"
+    password: false
+  - name: ONEBOT_NOTICE_POKE
+    description: "Deliver pokes aimed at the bot to the agent as a '[戳一戳]' turn (default true)"
+    prompt: "Deliver pokes? (true/false)"
+    password: false
+  - name: ONEBOT_RECALL_MODE
+    description: "context (default — when a message the agent already saw is recalled, deliver a '[撤回]' notice with reply_expected=False) or ignore"
+    prompt: "Recall handling: context/ignore (default context)"
+    password: false
+  - name: ONEBOT_MEDIA_ALLOW_PRIVATE
+    description: "Allow onebot_call media downloads from private/loopback/link-local addresses (default false — SSRF guard)"
+    prompt: "Allow private-address media downloads? (true/false)"
     password: false

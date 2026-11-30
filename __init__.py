@@ -58,6 +58,11 @@ YAML_TABLE = (
     ("admin_users", "ONEBOT_ADMIN_USERS", "str"),
     ("allow_all", "ONEBOT_ALLOW_ALL_USERS", "str"),
     ("max_msg_chars", "ONEBOT_MAX_MSG_CHARS", "str"),
+    ("group_mode", "ONEBOT_GROUP_MODE", "str"),
+    ("group_prompt", "ONEBOT_GROUP_PROMPT", "str"),
+    ("notice_poke", "ONEBOT_NOTICE_POKE", "str"),
+    ("recall_mode", "ONEBOT_RECALL_MODE", "str"),
+    ("media_allow_private", "ONEBOT_MEDIA_ALLOW_PRIVATE", "str"),
 )
 
 
@@ -190,8 +195,10 @@ def register(ctx) -> None:
         platform_hint=(
             "You are chatting via QQ (OneBot 11 / NapCat). QQ does not render "
             "Markdown — reply in plain text only, keep it short and conversational. "
-            "In groups you are woken only when explicitly @-mentioned or replied to; "
-            "inbound group messages carry a sender-name prefix. Images/voice/files "
+            "In groups you are woken only when explicitly @-mentioned or replied to, unless "
+            "the group's channel prompt says you see every message; inbound group messages "
+            "carry a sender-name prefix. QQ notices arrive as [戳一戳] (someone poked you) and "
+            "[撤回] (a message you saw was recalled) lines. Images/voice/files "
             "arrive as [图片:m1] / [语音:m1] / [文件:<name>:m1] markers — resolve them "
             "on demand with the onebot_call tool (get_image / get_record / get_file "
             "accept {media_id: 'm1'}; results include a ready-to-use local_file). "

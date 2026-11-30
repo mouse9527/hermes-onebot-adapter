@@ -1,0 +1,132 @@
+name: image
+
+# Derived image: official Hermes Agent v0.23.5 (pinned by index digest) + this plugin.
+# Pull requests build and smoke-test only; main pushes to ghcr.io/mouse9527/hermes-onebot-adapter
+# and prints the pushed digest in the step summary (deploy manifests pin that digest).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_TAG: docker.io/nousresearch/hermes-agent:v0.23.5
+
+jobs:
+  base-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: resolve
+        name: Resolve official index digest and compare with the Dockerfile pin
+        run: |
+          digest="$(docker buildx imagetools inspect "$BASE_TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          pinned="$(sed -n 's/^ARG HERMES_IMAGE=.*@\(sha256:[0-9a-f]*\)$/\1/p' Dockerfile)"
+          {
+            echo "### Base image"
+            echo
+            echo '```'
+            echo "$BASE_TAG"
+            echo "resolved index digest: $digest"
+            echo "Dockerfile pin:        $pinned"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$BASE_TAG" | head -40
+          if [ "$digest" != "$pinned" ]; then
+            echo "::error::Dockerfile pins $pinned but $BASE_TAG is $digest — update ARG HERMES_IMAGE"
+            exit 1
+          fi
+
+  build:
+    needs: base-digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (load for smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: hermes-onebot:ci
+          provenance: false
+
+      - name: Smoke — plugin is discovered as a bundled platform
+        run: |
+          docker run --rm hermes-onebot:ci plugins list 2>&1 | tee plugins.txt
+          grep -Ei 'onebot' plugins.txt
+
+      - name: Smoke — gateway materialises the OneBot listener
+        run: |
+          docker run -d --name hermes-smoke -p 127.0.0.1:18643:8643 \
+            -e ONEBOT_TOKEN=smoke-token -e ONEBOT_ALLOWED_GROUPS=30003 \
+            hermes-onebot:ci gateway run
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18643/health; then ok=1; break; fi
+            sleep 2
+          done
+          echo
+          docker logs hermes-smoke 2>&1 | tail -150
+          docker rm -f hermes-smoke >/dev/null
+          test -n "$ok"
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: github.event_name != 'pull_request'
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - id: push
+        name: Build and push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Report digest
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### Image"
+            echo
+            echo "Base: \`$BASE_TAG@${{ needs.base-digest.outputs.digest }}\`"
+            echo
+            echo "Pin by digest:"
+            echo
+            echo '```'
+            echo "ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

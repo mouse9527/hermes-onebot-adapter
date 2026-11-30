@@ -23,6 +23,7 @@ handler 返回值必须是 JSON 字符串（工具注册表只接受 str 结果�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import weakref
@@ -230,23 +231,82 @@ async def _bridge_media_ref(adapter, media_id: str) -> tuple[Optional[Any], str]
     return ref, ""
 
 
+_MAX_REDIRECTS = 3
+
+
+async def _url_is_fetchable(url: str, *, allow_private: bool) -> tuple[bool, str]:
+    """SSRF 护栏：只允许 http(s)，且（默认）主机解析出的每个地址都必须是公网地址。
+
+    残余风险：解析与连接之间的 DNS rebinding 未防（aiohttp 会再解析一次）；PoC 下
+    媒体 URL 来自实现端（NapCat）回包，不是群成员可直接控制的输入。
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False, "unparseable url"
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False, f"scheme {parts.scheme!r} not allowed"
+    if allow_private:
+        return True, ""
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            parts.hostname, port, type=socket.SOCK_STREAM)
+    except (OSError, ValueError) as exc:
+        return False, f"resolve failed: {exc}"
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False, "unparseable address"
+        if (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast
+                or addr.is_reserved or addr.is_unspecified):
+            return False, f"non-public address {addr}"
+    return True, ""
+
+
 async def _fetch_media_bytes(adapter, url: str) -> Optional[bytes]:
-    """从 URL 下载媒体字节（30s 超时、28MB 上限）；失败返回 None。"""
+    """从 URL 下载媒体字节（30s 超时、28MB 上限、手动跟随 ≤3 次重定向且每跳过 SSRF 护栏）。
+
+    上游写的是 ``session.get(url, follow_redirects=True)``——aiohttp 没有这个参数
+    （是 ``allow_redirects``），每次都抛 TypeError 被吞成「下载失败」，URL 兜底从未生效。
+    """
     import aiohttp
+    from yarl import URL
+
+    allow_private = bool(getattr(adapter, "media_allow_private", False))
+    current = url
     try:
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, follow_redirects=True) as resp:
-                resp.raise_for_status()
-                chunks = []
-                total = 0
-                async for chunk in resp.content.iter_chunked(65536):
-                    total += len(chunk)
-                    if total > _MAX_MEDIA_BYTES:
-                        logger.warning("onebot_call: 媒体下载超过 %d 字节上限", _MAX_MEDIA_BYTES)
-                        return None
-                    chunks.append(chunk)
-                return b"".join(chunks)
+            for _hop in range(_MAX_REDIRECTS + 1):
+                ok, reason = await _url_is_fetchable(current, allow_private=allow_private)
+                if not ok:
+                    logger.warning("onebot_call: 拒绝下载媒体 url=%s（%s）", current[:120], reason)
+                    return None
+                async with session.get(current, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location")
+                        if not location:
+                            return None
+                        current = str(resp.url.join(URL(location)))
+                        continue
+                    resp.raise_for_status()
+                    chunks = []
+                    total = 0
+                    async for chunk in resp.content.iter_chunked(65536):
+                        total += len(chunk)
+                        if total > _MAX_MEDIA_BYTES:
+                            logger.warning("onebot_call: 媒体下载超过 %d 字节上限", _MAX_MEDIA_BYTES)
+                            return None
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+            logger.info("onebot_call: 媒体下载重定向超过 %d 次 url=%s", _MAX_REDIRECTS, url[:120])
+            return None
     except Exception as exc:
         logger.info("onebot_call: 媒体下载失败 url=%s: %s", url[:120], exc)
         return None
@@ -410,9 +470,9 @@ async def _do_onebot_call(
     if action in _MEDIA_ACTIONS and isinstance(data, dict) and status == "ok" and retcode == 0:
         kind = "record" if action == "get_record" else (
             "image" if action == "get_image" else "file")
-        ref = await _bridge_media_ref(adapter, str((params or {}).get("media_id") or "")) \
-            if (params or {}).get("media_id") else (None, "")
-        await _localize_media(adapter, kind, ref[0], data)
+        # 上游这里按 params["media_id"] 再查一次引用，但 media_id 在上面桥接时已从
+        # params 里剔除，永远查不到；直接复用桥接出的 media_ref（文件名 / 扩展名推断用）
+        await _localize_media(adapter, kind, media_ref, data)
     return {
         "success": True,
         "action": action,

@@ -129,14 +129,18 @@ class TestApplyYamlBridge:
         assert os.environ["ONEBOT_DM_POLICY"] == "open"
         assert os.environ["ONEBOT_ALLOWED_GROUPS"] == "123,456"
 
-    def test_env_wins_not_overwritten(self, monkeypatch):
+    def test_yaml_wins_over_plain_process_env(self, monkeypatch):
+        """Hermes v0.23.5 起（yaml_env_setter，#110295）：进程环境里的普通值会被 config.yaml
+        的显式键替换；只有 ``.env`` / secret source 提供的值才优先（#109032）。上游这条测试
+        写于旧语义（进程 env 一律优先），M-362 钉到 v0.23.5 后按新语义改写。
+        部署含义：同一个键不要在 Pod env 和 config.yaml 里各写一份。"""
         monkeypatch.setenv("ONEBOT_DM_POLICY", "allowlist")
         monkeypatch.setenv("ONEBOT_PORT", "8643")
         seeded = plugin._apply_yaml_config({}, {"dm_policy": "open", "port": 9001})
         import os
-        assert os.environ["ONEBOT_DM_POLICY"] == "allowlist"  # env 未被改写
-        assert os.environ["ONEBOT_PORT"] == "8643"
-        assert seeded["dm_policy"] == "open"  # 种子仍携带 YAML 值
+        assert os.environ["ONEBOT_DM_POLICY"] == "open"
+        assert os.environ["ONEBOT_PORT"] == "9001"
+        assert seeded["dm_policy"] == "open"  # 种子携带 YAML 值
 
     def test_empty_platform_cfg_returns_none(self):
         assert plugin._apply_yaml_config({}, {}) is None
@@ -146,6 +150,8 @@ class TestApplyYamlBridge:
             "token", "host", "port", "path", "http_url", "dm_policy",
             "group_policy", "allowed_users", "group_allowed_users",
             "allowed_groups", "admin_users", "allow_all", "max_msg_chars",
+            # M-362 增补
+            "group_mode", "group_prompt", "notice_poke", "recall_mode", "media_allow_private",
         }
         assert {row[0] for row in plugin.YAML_TABLE} == documented
 

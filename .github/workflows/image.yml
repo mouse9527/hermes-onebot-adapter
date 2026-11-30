@@ -1,0 +1,187 @@
+name: image
+
+# Derived image: official Hermes Agent v0.23.5 (pinned by index digest) + this plugin.
+# Pull requests build and smoke-test only; main pushes to ghcr.io/mouse9527/hermes-onebot-adapter
+# and prints the pushed digest in the step summary (deploy manifests pin that digest).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_TAG: docker.io/nousresearch/hermes-agent:v0.23.5
+
+jobs:
+  base-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: resolve
+        name: Resolve official index digest and compare with the Dockerfile pin
+        run: |
+          digest="$(docker buildx imagetools inspect "$BASE_TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          pinned="$(sed -n 's/^ARG HERMES_IMAGE=.*@\(sha256:[0-9a-f]*\)$/\1/p' Dockerfile)"
+          {
+            echo "### Base image"
+            echo
+            echo '```'
+            echo "$BASE_TAG"
+            echo "resolved index digest: $digest"
+            echo "Dockerfile pin:        $pinned"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$BASE_TAG" | head -40
+          if [ "$digest" != "$pinned" ]; then
+            echo "::error::Dockerfile pins $pinned but $BASE_TAG is $digest — update ARG HERMES_IMAGE"
+            exit 1
+          fi
+
+  build:
+    needs: base-digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (load for smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: hermes-onebot:ci
+          provenance: false
+
+      - name: Smoke — plugin is discovered as a bundled platform
+        run: |
+          docker run --rm hermes-onebot:ci plugins list 2>&1 | tee plugins.txt
+          if grep -Ei 'unreadable plugin|onebot.*(error|failed)' plugins.txt; then exit 1; fi
+          grep -Ei 'onebot-adapter|platforms/onebot' plugins.txt
+
+      - name: Smoke — gateway materialises the OneBot listener
+        run: |
+          docker run -d --name hermes-smoke -p 127.0.0.1:18643:8643 \
+            -e ONEBOT_TOKEN=smoke-token -e ONEBOT_ALLOWED_GROUPS=30003 \
+            hermes-onebot:ci gateway run
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18643/health; then ok=1; break; fi
+            sleep 2
+          done
+          echo
+          docker logs hermes-smoke 2>&1 | tail -150
+          docker rm -f hermes-smoke >/dev/null
+          test -n "$ok"
+
+      # ── End to end: real Hermes gateway (this image) + fake OpenAI-compatible model + OneBot stub ──
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: E2E — start fake model and the gateway
+        run: |
+          python -m pip install --quiet "aiohttp>=3.9,<4" "PyYAML>=6"
+          mkdir -p "$RUNNER_TEMP/e2e" e2e-home
+          nohup python tests/e2e/fake_openai.py --port 18080 --log "$RUNNER_TEMP/e2e/model-requests.jsonl" \
+            > "$RUNNER_TEMP/e2e/fake-model.log" 2>&1 &
+          cat > e2e-home/config.yaml <<'YAML'
+          model:
+            default: fake-model
+            provider: custom
+            base_url: http://127.0.0.1:18080/v1
+            api_key: e2e-not-a-secret
+            context_length: 128000
+          group_sessions_per_user: false
+          YAML
+          docker run -d --name hermes-e2e --network host -v "$PWD/e2e-home:/opt/data" \
+            -e ONEBOT_TOKEN=e2e-token -e ONEBOT_HOST=127.0.0.1 \
+            -e ONEBOT_ALLOWED_USERS=20001 -e ONEBOT_ALLOWED_GROUPS=30003 -e ONEBOT_GROUP_MODE=all \
+            hermes-onebot:ci gateway run
+          ok=""
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8643/health; then ok=1; break; fi
+            sleep 2
+          done
+          echo
+          if [ -z "$ok" ]; then docker logs hermes-e2e 2>&1 | tail -200; exit 1; fi
+
+      - name: E2E — replay the stub scenario against the gateway
+        run: python tests/e2e/run_e2e.py --url ws://127.0.0.1:8643/onebot/ws --token e2e-token --out "$RUNNER_TEMP/e2e"
+
+      - name: E2E — report and logs
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/e2e/report.md" ]; then
+            { echo "## E2E: real Hermes gateway + fake model + OneBot stub"; echo; cat "$RUNNER_TEMP/e2e/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "── model requests ──"; cat "$RUNNER_TEMP/e2e/model-requests.jsonl" 2>/dev/null | tail -40 || true
+          echo "── gateway log ──"; docker logs hermes-e2e 2>&1 | grep -v '^  + ' | tail -200 || true
+          docker logs hermes-e2e > "$RUNNER_TEMP/e2e/gateway.log" 2>&1 || true
+          docker rm -f hermes-e2e >/dev/null 2>&1 || true
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-e2e
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: github.event_name != 'pull_request'
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - id: push
+        name: Build and push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Report digest
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### Image"
+            echo
+            echo "Base: \`$BASE_TAG@${{ needs.base-digest.outputs.digest }}\`"
+            echo
+            echo "Pin by digest:"
+            echo
+            echo '```'
+            echo "ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

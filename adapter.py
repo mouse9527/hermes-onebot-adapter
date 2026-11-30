@@ -31,9 +31,10 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
@@ -89,6 +90,22 @@ MAX_MESSAGE_LENGTH = QQ_TEXT_LIMIT * 4  # QQ 无硬限制；给网关一个宽�
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _POLICIES = {"open", "allowlist", "disabled"}
+_GROUP_MODES = {"mention", "all"}
+_RECALL_MODES = {"context", "ignore"}
+_NUMERIC_ID_RE = re.compile(r"^-?\d+$")  # OneBot message_id（NapCat 可为负数）
+RECENT_TEXT_CAPACITY = 200   # 撤回提示用：最近送进 agent 的消息原文环
+RECALL_QUOTE_LIMIT = 200     # 撤回提示里引用原文的最大字符数
+
+# 群聊全量模式（ONEBOT_GROUP_MODE=all）下给模型的会话级说明：每条群消息都会送进来，
+# 未 @ 的消息以 reply_expected=False 送达——模型回 [SILENT] 即不发言（网关
+# response_filters.silence_allowed 放行裸沉默标记）。文本须会话内稳定（进 cached-agent 签名）。
+DEFAULT_GROUP_PROMPT = (
+    "You are a member of this QQ group and you see every message in it, not only the ones "
+    "addressed to you. Messages that @-mention you or reply to you expect an answer. For any "
+    "other message, decide like a person in the group would: speak only when you genuinely "
+    "have something to add; otherwise reply with exactly [SILENT] (nothing else) and nothing "
+    "will be sent. Lines starting with [戳一戳] or [撤回] are QQ notices, not chat text."
+)
 
 
 def check_onebot_requirements() -> bool:
@@ -319,6 +336,22 @@ class OnebotAdapter(BasePlatformAdapter):
             _extra_or_secret(extra, "outbound_strip_prefixes", "ONEBOT_STRIP_PREFIXES", ""),
         )
 
+        # ── 群聊模式 / 通知（M-362 PoC 增补）──
+        self._group_mode: str = self._normalize_choice(
+            _extra_or_secret(extra, "group_mode", "ONEBOT_GROUP_MODE", "mention"),
+            _GROUP_MODES, "mention", "ONEBOT_GROUP_MODE")
+        self._group_prompt: str = str(
+            _extra_or_secret(extra, "group_prompt", "ONEBOT_GROUP_PROMPT", "") or ""
+        ).strip() or DEFAULT_GROUP_PROMPT
+        self._notice_poke: bool = _truthy(
+            _extra_or_secret(extra, "notice_poke", "ONEBOT_NOTICE_POKE", "true"))
+        self._recall_mode: str = self._normalize_choice(
+            _extra_or_secret(extra, "recall_mode", "ONEBOT_RECALL_MODE", "context"),
+            _RECALL_MODES, "context", "ONEBOT_RECALL_MODE")
+        self._media_allow_private: bool = _truthy(
+            _extra_or_secret(extra, "media_allow_private", "ONEBOT_MEDIA_ALLOW_PRIVATE", ""))
+        self._delegate_group_chats_to_gateway(config)
+
         # ── 运行时状态 ──
         self._runner: Optional["web.AppRunner"] = None  # type: ignore[name-defined]
         self._site: Optional["web.TCPSite"] = None  # type: ignore[name-defined]
@@ -337,6 +370,10 @@ class OnebotAdapter(BasePlatformAdapter):
         # 最近一条通过门控的入站消息归属（tools.py 管理员档判定用）
         self._last_session_user: Optional[str] = None
         self._last_session_chat_id: Optional[str] = None
+        # 最近送进 agent 的消息：message_id → (chat_id, 发送者显示名, 原文)；撤回提示用
+        self._recent_texts: "OrderedDict[str, tuple[str, str, str]]" = OrderedDict()
+        # user_id → 最近见到的显示名（戳一戳提示用，不额外发 API）
+        self._known_names: "OrderedDict[str, str]" = OrderedDict()
 
         self._dedup = MessageDeduplicator()
 
@@ -354,6 +391,71 @@ class OnebotAdapter(BasePlatformAdapter):
             logger.warning("[onebot] %s=%r 不是合法策略（open/allowlist/disabled），按 allowlist 处理",
                            env_name, raw)
         return "allowlist"
+
+    @staticmethod
+    def _normalize_choice(raw: Any, allowed: set[str], default: str, env_name: str) -> str:
+        """枚举配置归一化；非法值回退默认值并告警。"""
+        value = str(raw or "").strip().lower()
+        if value in allowed:
+            return value
+        if value:
+            logger.warning("[onebot] %s=%r 不是合法取值（%s），按 %s 处理",
+                           env_name, raw, "/".join(sorted(allowed)), default)
+        return default
+
+    def _delegate_group_chats_to_gateway(self, config: PlatformConfig) -> None:
+        """把适配器的群白名单告诉网关的用户门（``extra.group_allowed_chats``）。
+
+        网关 ``authz_mixin._principal_authorized`` 在 ``ONEBOT_ALLOWED_USERS`` 有值时用它
+        判定**所有**发送者（含群成员），没值时对群消息默认拒绝——于是「群白名单内、
+        群成员不限」（README 文档承诺的行为）实际不成立：群成员不在私聊白名单里就被网关
+        拒掉。网关的 chat 级授权读 ``extra.group_allowed_chats``（``_chat_scoped_grant``），
+        这里按 ``allowlist`` 策略下的群白名单填它（``group:<gid>``，与入站 chat_id 一致）。
+        适配器自己仍先做门控（含 ``ONEBOT_GROUP_ALLOWED_USERS`` 收紧到人），网关只是不再
+        重复拒绝。``open`` 策略不填（网关仍需 ``ONEBOT_ALLOW_ALL_USERS``，保持 fail-closed）；
+        配置里已显式写了 ``group_allowed_chats`` 时不覆盖。
+        """
+        extra = getattr(config, "extra", None)
+        if not isinstance(extra, dict) or "group_allowed_chats" in extra:
+            return
+        if self._group_policy != "allowlist" or not self._allowed_groups:
+            return
+        if "*" in self._allowed_groups:
+            extra["group_allowed_chats"] = ["*"]
+        else:
+            extra["group_allowed_chats"] = [f"group:{gid}" for gid in self._allowed_groups]
+
+    @property
+    def group_mode(self) -> str:
+        """群聊模式：``mention``（只有 @ / 回复机器人才送进 agent）或 ``all``（全量送入）。"""
+        return self._group_mode
+
+    @property
+    def media_allow_private(self) -> bool:
+        """``onebot_call`` 媒体下载是否允许私网 / 回环地址（默认 False，SSRF 护栏）。"""
+        return self._media_allow_private
+
+    def _remember_name(self, user_id: str, name: Optional[str]) -> None:
+        if not user_id or not name:
+            return
+        self._known_names[user_id] = name
+        self._known_names.move_to_end(user_id)
+        while len(self._known_names) > RECENT_TEXT_CAPACITY:
+            self._known_names.popitem(last=False)
+
+    def _remember_text(self, message_id: str, chat_id: str, sender: str, text: str) -> None:
+        if not message_id:
+            return
+        self._recent_texts[message_id] = (chat_id, sender, text)
+        self._recent_texts.move_to_end(message_id)
+        while len(self._recent_texts) > RECENT_TEXT_CAPACITY:
+            self._recent_texts.popitem(last=False)
+
+    def _channel_prompt_for(self, chat_type: str) -> Optional[str]:
+        """全量群模式下给群会话的固定说明；其它情况不加（与上游行为一致）。"""
+        if chat_type == "group" and self._group_mode == "all":
+            return self._group_prompt
+        return None
 
     @property
     def name(self) -> str:
@@ -716,7 +818,7 @@ class OnebotAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
 
     def _dispatch(self, payload: dict, ws: Any) -> None:
-        """按帧内容分派：API 回包 / meta / message；notice & request 仅记日志。"""
+        """按帧内容分派：API 回包 / meta / message / notice（戳一戳、撤回）；request 仅记日志。"""
         echo = payload.get("echo")
         if echo is not None and str(echo).strip():
             # 任何带非空 echo 的帧都是 API 回包：resolve 或丢弃，绝不进消息流——
@@ -730,6 +832,9 @@ class OnebotAdapter(BasePlatformAdapter):
             return
         if post_type == "message":
             self._spawn(self._handle_message_event(payload))
+            return
+        if post_type == "notice":
+            self._spawn(self._handle_notice_event(payload))
             return
         if post_type == "message_sent":  # go-cqhttp 系回显，等同 self 消息
             logger.debug("[%s] 忽略 message_sent 回显", self.name)
@@ -852,6 +957,7 @@ class OnebotAdapter(BasePlatformAdapter):
                        or str(sender.get("nickname") or "").strip())
         user_name = sender_name or None
 
+        reply_expected = True
         if chat_type == "group":
             triggered = mentioned
             if not triggered and quoted is not None and self._self_id:
@@ -863,11 +969,15 @@ class OnebotAdapter(BasePlatformAdapter):
                              self.name, group_id, user_id)
                 triggered = True
             if not triggered:
-                logger.debug("[%s] 群消息未触发（未 @ 机器人且非回复机器人）group_id=%s user_id=%s",
-                             self.name, group_id, user_id)
-                return
+                if self._group_mode != "all":
+                    logger.debug("[%s] 群消息未触发（未 @ 机器人且非回复机器人）group_id=%s user_id=%s",
+                                 self.name, group_id, user_id)
+                    return
+                # 全量模式：未 @ 的群消息也送进 agent，但标记「不期待回复」——
+                # 模型回裸 [SILENT] 时网关直接沉默（silence_allowed: reply_expected is False）
+                reply_expected = False
             if not text:
-                logger.debug("[%s] 群消息已触发但无文本内容，忽略", self.name)
+                logger.debug("[%s] 群消息无文本内容，忽略", self.name)
                 return
             if sender_name:
                 text = f"{sender_name}：\n{text}"  # 群共享会话：带发送者前缀便于区分
@@ -877,6 +987,8 @@ class OnebotAdapter(BasePlatformAdapter):
                 return
 
         chat_id = f"group:{group_id}" if chat_type == "group" else user_id
+        self._remember_name(user_id, user_name)
+        self._remember_text(msg_key, chat_id, user_name or user_id, "".join(text_parts).strip())
         # 工具层管理员归属：记录最近一次通过门控的调用者与所属会话
         self._last_session_user = user_id
         self._last_session_chat_id = chat_id
@@ -895,6 +1007,8 @@ class OnebotAdapter(BasePlatformAdapter):
             message_id=msg_key,
             media_urls=[],   # 按需拉取模式：媒体不下载，agent 用工具经 media_id 取
             media_types=[],
+            channel_prompt=self._channel_prompt_for(chat_type),
+            reply_expected=reply_expected,
         )
         if reply_id:
             event.reply_to_message_id = reply_id
@@ -907,6 +1021,131 @@ class OnebotAdapter(BasePlatformAdapter):
             else:
                 event.reply_to_text = "[引用消息]"
 
+        await self.handle_message(event)
+
+    # ------------------------------------------------------------------
+    # 入站通知：戳一戳 / 撤回（M-362 PoC 增补）
+    # ------------------------------------------------------------------
+
+    async def _handle_notice_event(self, payload: dict) -> None:
+        """单条 notice 事件的处理（异常只记日志，不杀后台任务）。"""
+        try:
+            await self._process_notice_event(payload)
+        except Exception:
+            logger.exception("[%s] 处理通知事件失败", self.name)
+
+    async def _process_notice_event(self, payload: dict) -> None:
+        notice_type = str(payload.get("notice_type") or "")
+        sub_type = str(payload.get("sub_type") or "")
+        if notice_type == "notify" and sub_type == "poke":
+            await self._process_poke(payload)
+        elif notice_type in ("group_recall", "friend_recall"):
+            await self._process_recall(payload, notice_type)
+        else:
+            logger.debug("[%s] 忽略 notice_type=%r sub_type=%r", self.name, notice_type, sub_type)
+
+    async def _process_poke(self, payload: dict) -> None:
+        """戳一戳：只处理**戳机器人自己**的，作为一条期待回应的入站事件送进 agent。
+
+        戳别人的不送（群里互戳是噪声，且全量模式也不需要它当上下文）。合成事件
+        ``allow_gateway_control=False``：通知文本永远不当斜杠命令解析；``message_id``
+        留空：没有可引用的 QQ 消息，出站不挂 reply 段。
+        """
+        if not self._notice_poke:
+            return
+        user_id = str(payload.get("user_id") or "").strip()
+        target_id = str(payload.get("target_id") or "").strip()
+        group_id = str(payload.get("group_id") or "").strip()
+        if not user_id or not self._self_id or target_id != self._self_id:
+            logger.debug("[%s] 戳一戳目标不是自己，忽略 target_id=%s", self.name, target_id)
+            return
+        if user_id == self._self_id:
+            return
+        chat_type = "group" if group_id else "dm"
+        if not self._authorize(chat_type, user_id, group_id):
+            return
+        dedup_key = f"poke:{group_id}:{user_id}:{payload.get('time') or ''}"
+        if self._dedup.is_duplicate(dedup_key):
+            return
+        user_name = self._known_names.get(user_id)
+        who = user_name or user_id
+        text = f"[戳一戳] {who} 戳了戳你"
+        chat_id = f"group:{group_id}" if chat_type == "group" else user_id
+        self._last_session_user = user_id
+        self._last_session_chat_id = chat_id
+        source = self.build_source(
+            chat_id=chat_id, chat_type=chat_type, user_id=user_id, user_name=user_name)
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            user_id=user_id,
+            user_name=user_name,
+            source=source,
+            raw_message=payload,
+            message_id=None,
+            media_urls=[],
+            media_types=[],
+            channel_prompt=self._channel_prompt_for(chat_type),
+            allow_gateway_control=False,
+            reply_expected=True,
+        )
+        await self.handle_message(event)
+
+    async def _process_recall(self, payload: dict, notice_type: str) -> None:
+        """撤回：只对 **agent 已经看过** 的消息发一条上下文通知（``reply_expected=False``）。
+
+        取舍：Hermes 不能从会话转录里删掉已入库的原消息，所以只能补一条「这条被撤回了」
+        的上下文，让她自己决定要不要回应（回 [SILENT] 即不发言）。代价是一次模型调用；
+        没送进过 agent 的消息（未 @ 的群消息在 mention 模式下、门控拒绝的）被撤回时
+        什么也不做。``ONEBOT_RECALL_MODE=ignore`` 完全关掉。
+        """
+        if self._recall_mode == "ignore":
+            return
+        message_id = str(payload.get("message_id") or "").strip()
+        if not message_id:
+            return
+        remembered = self._recent_texts.get(message_id)
+        if remembered is None:
+            logger.debug("[%s] 撤回的消息 %s 未送进过 agent，忽略", self.name, message_id)
+            return
+        chat_id, sender_name, original = remembered
+        user_id = str(payload.get("user_id") or "").strip()
+        operator_id = str(payload.get("operator_id") or user_id).strip()
+        if self._self_id and operator_id == self._self_id:
+            return  # 自己撤回自己（或管理员身份撤回）的，不回灌
+        group_id = str(payload.get("group_id") or "").strip()
+        chat_type = "group" if notice_type == "group_recall" else "dm"
+        if chat_type == "group" and not group_id:
+            return
+        actor = operator_id or user_id
+        if not actor or not self._authorize(chat_type, actor, group_id):
+            return
+        if self._dedup.is_duplicate(f"recall:{message_id}"):
+            return
+        self._recent_texts.pop(message_id, None)
+        quoted = original if len(original) <= RECALL_QUOTE_LIMIT else original[:RECALL_QUOTE_LIMIT] + "…"
+        if operator_id and user_id and operator_id != user_id:
+            operator_name = self._known_names.get(operator_id) or operator_id
+            text = f"[撤回] {operator_name} 撤回了 {sender_name} 的一条消息：「{quoted}」"
+        else:
+            text = f"[撤回] {sender_name} 撤回了一条消息：「{quoted}」"
+        source = self.build_source(
+            chat_id=chat_id, chat_type=chat_type, user_id=actor,
+            user_name=self._known_names.get(actor))
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            user_id=actor,
+            user_name=self._known_names.get(actor),
+            source=source,
+            raw_message=payload,
+            message_id=None,
+            media_urls=[],
+            media_types=[],
+            channel_prompt=self._channel_prompt_for(chat_type),
+            allow_gateway_control=False,
+            reply_expected=False,
+        )
         await self.handle_message(event)
 
     async def _fetch_quoted_message(
@@ -1070,8 +1309,9 @@ class OnebotAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
     ) -> SendResult:
         """用 ``send_msg`` 发送预构造段数组（reply 段只挂在首条上）。"""
-        if reply_to:
-            segments = [{"type": "reply", "data": {"id": str(reply_to)}}, *segments]
+        if reply_to and _NUMERIC_ID_RE.match(str(reply_to).strip()):
+            # 只给真实的 OneBot message_id 挂引用（合成的通知事件没有可引用的消息）
+            segments = [{"type": "reply", "data": {"id": str(reply_to).strip()}}, *segments]
         params: dict[str, Any] = {"message": segments}
         if chat_type == "group":
             params["group_id"] = _coerce_int(target)

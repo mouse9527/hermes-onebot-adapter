@@ -13,8 +13,11 @@ ARG HERMES_IMAGE=docker.io/nousresearch/hermes-agent:v0.23.5@sha256:bc79a80fc9cb
 FROM ${HERMES_IMAGE}
 
 ARG PLUGIN_DIR=/opt/hermes/plugins/platforms/onebot
-COPY --chmod=0644 __init__.py adapter.py formatting.py outbound.py segments.py standalone.py tools.py plugin.yaml LICENSE ${PLUGIN_DIR}/
-COPY --chmod=0644 skills/onebot/SKILL.md ${PLUGIN_DIR}/skills/onebot/SKILL.md
+COPY __init__.py adapter.py formatting.py outbound.py segments.py standalone.py tools.py plugin.yaml LICENSE ${PLUGIN_DIR}/
+COPY skills/onebot/SKILL.md ${PLUGIN_DIR}/skills/onebot/SKILL.md
+# Root-owned, world-readable, not writable by the runtime user (UID 10000): the agent cannot edit its own bridge.
+# (`COPY --chmod=0644` would also apply 0644 to the created directories and make them untraversable.)
+RUN chown -R root:root ${PLUGIN_DIR} && chmod -R u=rwX,go=rX ${PLUGIN_DIR}
 
 LABEL org.opencontainers.image.source="https://github.com/mouse9527/hermes-onebot-adapter" \
       org.opencontainers.image.description="Hermes Agent v0.23.5 + hermes-onebot-adapter (private fork of rays1d/hermes-onebot-adapter, MIT)"

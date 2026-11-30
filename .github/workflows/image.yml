@@ -71,7 +71,8 @@ jobs:
       - name: Smoke — plugin is discovered as a bundled platform
         run: |
           docker run --rm hermes-onebot:ci plugins list 2>&1 | tee plugins.txt
-          grep -Ei 'onebot' plugins.txt
+          if grep -Ei 'unreadable plugin|onebot.*(error|failed)' plugins.txt; then exit 1; fi
+          grep -Ei 'onebot-adapter|platforms/onebot' plugins.txt
 
       - name: Smoke — gateway materialises the OneBot listener
         run: |

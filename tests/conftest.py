@@ -62,6 +62,30 @@ def _ensure_hermes_importable() -> None:
 _ensure_hermes_importable()
 
 
+def _preload_hermes_tools_package() -> None:
+    """让 ``sys.modules["tools"]`` 指向 Hermes 的 ``tools`` 包（M-362）。
+
+    ``python -m pytest`` 把 cwd（插件仓库根）放在 ``sys.path[0]``，仓库根恰好有个
+    ``tools.py``：谁先 ``import tools`` 谁就决定它是哪个。上游在 hermes main 上靠
+    ``gateway.*`` 顺带先导入了 Hermes 的 ``tools``；v0.23.5 不再顺带导入，于是
+    ``from tools import clarify_gateway`` 撞上插件的 ``tools.py``（相对导入失败）。
+    这里在导入路径里暂时去掉仓库根，先把 Hermes 的包导进来。
+    """
+    import importlib
+    if "tools" in sys.modules:
+        return
+    saved = list(sys.path)
+    sys.path[:] = [p for p in sys.path
+                   if p not in ("", ".") and Path(p or ".").resolve() != REPO_ROOT]
+    try:
+        importlib.import_module("tools")
+    finally:
+        sys.path[:] = saved
+
+
+_preload_hermes_tools_package()
+
+
 def _load_plugin_package() -> None:
     """把插件仓库根注册成包 ``onebot_plugin``（幂等）。
 
@@ -95,6 +119,19 @@ if "onebot" not in Platform._value2member_map_:
 # ---------------------------------------------------------------------------
 # 隔离：HERMES_HOME（runtime status 文件）与 gateway lock 目录
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _clean_onebot_env(monkeypatch):
+    """每个测试从干净的 ``ONEBOT_*`` 环境开始（M-362）。
+
+    YAML→env 桥接测试直接写 ``os.environ``（不经 monkeypatch，不会被撤销），残留的
+    ``ONEBOT_PORT=9001`` 会让之后起的 adapter 全绑到 9001（env 优先于 extra）——单个
+    adapter 的测试碰巧能过，同时起两个 adapter 的集成测试就端口冲突。桥接标记变量名里
+    也带 ``ONEBOT_``，一起清掉。
+    """
+    for name in [k for k in os.environ if "ONEBOT_" in k]:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def _isolated_hermes_paths(tmp_path, monkeypatch):

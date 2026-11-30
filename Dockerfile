@@ -9,7 +9,7 @@
 #
 # Base is pinned by the multi-arch index digest of the official tag (resolved in CI with
 # `docker buildx imagetools inspect`, see .github/workflows/image.yml).
-ARG HERMES_IMAGE=docker.io/nousresearch/hermes-agent:v0.23.5@sha256:0000000000000000000000000000000000000000000000000000000000000000
+ARG HERMES_IMAGE=docker.io/nousresearch/hermes-agent:v0.23.5@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854
 FROM ${HERMES_IMAGE}
 
 ARG PLUGIN_DIR=/opt/hermes/plugins/platforms/onebot

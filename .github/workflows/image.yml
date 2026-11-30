@@ -89,6 +89,60 @@ jobs:
           docker rm -f hermes-smoke >/dev/null
           test -n "$ok"
 
+      # ── End to end: real Hermes gateway (this image) + fake OpenAI-compatible model + OneBot stub ──
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: E2E — start fake model and the gateway
+        run: |
+          python -m pip install --quiet "aiohttp>=3.9,<4" "PyYAML>=6"
+          mkdir -p "$RUNNER_TEMP/e2e" e2e-home
+          nohup python tests/e2e/fake_openai.py --port 18080 --log "$RUNNER_TEMP/e2e/model-requests.jsonl" \
+            > "$RUNNER_TEMP/e2e/fake-model.log" 2>&1 &
+          cat > e2e-home/config.yaml <<'YAML'
+          model:
+            default: fake-model
+            provider: custom
+            base_url: http://127.0.0.1:18080/v1
+            api_key: e2e-not-a-secret
+            context_length: 128000
+          group_sessions_per_user: false
+          YAML
+          docker run -d --name hermes-e2e --network host -v "$PWD/e2e-home:/opt/data" \
+            -e ONEBOT_TOKEN=e2e-token -e ONEBOT_HOST=127.0.0.1 \
+            -e ONEBOT_ALLOWED_USERS=20001 -e ONEBOT_ALLOWED_GROUPS=30003 -e ONEBOT_GROUP_MODE=all \
+            hermes-onebot:ci gateway run
+          ok=""
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8643/health; then ok=1; break; fi
+            sleep 2
+          done
+          echo
+          if [ -z "$ok" ]; then docker logs hermes-e2e 2>&1 | tail -200; exit 1; fi
+
+      - name: E2E — replay the stub scenario against the gateway
+        run: python tests/e2e/run_e2e.py --url ws://127.0.0.1:8643/onebot/ws --token e2e-token --out "$RUNNER_TEMP/e2e"
+
+      - name: E2E — report and logs
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/e2e/report.md" ]; then
+            { echo "## E2E: real Hermes gateway + fake model + OneBot stub"; echo; cat "$RUNNER_TEMP/e2e/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "── model requests ──"; cat "$RUNNER_TEMP/e2e/model-requests.jsonl" 2>/dev/null | tail -40 || true
+          echo "── gateway log ──"; docker logs hermes-e2e 2>&1 | grep -v '^  + ' | tail -200 || true
+          docker logs hermes-e2e > "$RUNNER_TEMP/e2e/gateway.log" 2>&1 || true
+          docker rm -f hermes-e2e >/dev/null 2>&1 || true
+
+      - name: Upload e2e artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-e2e
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
       - name: Log in to ghcr.io
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
